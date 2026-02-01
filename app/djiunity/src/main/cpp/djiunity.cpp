@@ -1,0 +1,247 @@
+#include <jni.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#include <android/log.h>
+#include <ctime>
+#include <cstdint>
+
+#ifndef UNITY_INTERFACE_API
+#define UNITY_INTERFACE_API
+#endif
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "DJIUnity", __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "DJIUnity", __VA_ARGS__)
+
+static JavaVM* g_vm = nullptr;
+
+static GLuint   g_texId = 0;
+static jobject  g_surfaceTexture = nullptr; // GlobalRef
+static jmethodID g_updateTexImage = nullptr;
+
+/* -------- timing / counters -------- */
+static uint64_t g_updates = 0;
+static uint64_t g_prevUpdateMs = 0;
+static uint64_t g_lastHeartbeatMs = 0;
+
+/* -------- helpers -------- */
+
+static uint64_t NowMs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+// Returns true if thread was already attached, false if we attached it.
+static bool GetEnvScoped(JNIEnv** outEnv) {
+    *outEnv = nullptr;
+    if (!g_vm) return true;
+
+    JNIEnv* env = nullptr;
+    jint res = g_vm->GetEnv((void**)&env, JNI_VERSION_1_6);
+    if (res == JNI_OK && env) {
+        *outEnv = env;
+        return true; // already attached
+    }
+
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        *outEnv = nullptr;
+        return true; // treat as already-attached to avoid detach on failure
+    }
+
+    *outEnv = env;
+    return false; // we attached
+}
+
+static void DetachIfNeeded(bool alreadyAttached) {
+    if (!alreadyAttached && g_vm) {
+        g_vm->DetachCurrentThread();
+    }
+}
+
+static void LogGlError(const char* where) {
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        LOGW("DJIUnityNative - GL error at %s: 0x%x", where, err);
+    }
+}
+
+static void ClearJavaRefs(JNIEnv* env) {
+    if (!env) return;
+    if (g_surfaceTexture) {
+        env->DeleteGlobalRef(g_surfaceTexture);
+        g_surfaceTexture = nullptr;
+    }
+    g_updateTexImage = nullptr;
+}
+
+jint JNI_OnLoad(JavaVM* vm, void*) {
+    g_vm = vm;
+    LOGI("DJIUnityNative - JNI_OnLoad called, VM stored.");
+    return JNI_VERSION_1_6;
+}
+
+extern "C" {
+
+/**
+ * Called from C# / Java bridge with a jobject SurfaceTexture.
+ * The passed pointer MUST be a valid jobject (local ref) from JNI side.
+ */
+JNIEXPORT void JNICALL DJI_SetSurfaceTexture(void* stPtr) {
+    JNIEnv* env = nullptr;
+    bool alreadyAttached = GetEnvScoped(&env);
+    if (!env) {
+        LOGW("DJIUnityNative - DJI_SetSurfaceTexture: no JNIEnv");
+        return;
+    }
+
+    jobject localObj = (jobject)stPtr;
+    if (!localObj) {
+        LOGW("DJIUnityNative - DJI_SetSurfaceTexture: stPtr is null");
+        DetachIfNeeded(alreadyAttached);
+        return;
+    }
+
+    // Replace existing global ref
+    ClearJavaRefs(env);
+    g_surfaceTexture = env->NewGlobalRef(localObj);
+    if (!g_surfaceTexture) {
+        LOGW("DJIUnityNative - DJI_SetSurfaceTexture: NewGlobalRef failed");
+        DetachIfNeeded(alreadyAttached);
+        return;
+    }
+
+    jclass stClass = env->GetObjectClass(g_surfaceTexture);
+    if (!stClass) {
+        LOGW("DJIUnityNative - DJI_SetSurfaceTexture: GetObjectClass failed");
+        ClearJavaRefs(env);
+        DetachIfNeeded(alreadyAttached);
+        return;
+    }
+
+    g_updateTexImage = env->GetMethodID(stClass, "updateTexImage", "()V");
+    env->DeleteLocalRef(stClass);
+
+    if (!g_updateTexImage) {
+        LOGW("DJIUnityNative - DJI_SetSurfaceTexture: updateTexImage method not found");
+    }
+
+    // Reset counters on new SurfaceTexture
+    g_updates = 0;
+    g_prevUpdateMs = 0;
+    g_lastHeartbeatMs = 0;
+
+    LOGI("DJIUnityNative - DJI_SetSurfaceTexture globalref=%p", g_surfaceTexture);
+
+    DetachIfNeeded(alreadyAttached);
+}
+
+JNIEXPORT void JNICALL DJI_ClearSurfaceTexture() {
+    JNIEnv* env = nullptr;
+    bool alreadyAttached = GetEnvScoped(&env);
+    if (!env) {
+        LOGW("DJIUnityNative - DJI_ClearSurfaceTexture: no JNIEnv");
+        return;
+    }
+
+    ClearJavaRefs(env);
+
+    // Reset counters
+    g_updates = 0;
+    g_prevUpdateMs = 0;
+    g_lastHeartbeatMs = 0;
+
+    LOGI("DJIUnityNative - DJI_ClearSurfaceTexture done");
+
+    DetachIfNeeded(alreadyAttached);
+}
+
+// optional: keep for logging
+JNIEXPORT void JNICALL DJI_BeginCreateOESTexture(int reqW, int reqH) {
+    LOGI("DJIUnityNative - DJI_BeginCreateOESTexture called: %dx%d", reqW, reqH);
+}
+
+/* -------- Unity render event -------- */
+
+static void UNITY_INTERFACE_API OnRenderEvent(int eventID) {
+    if (eventID == 1) {
+        // (re)create texture on render thread
+        if (g_texId != 0) {
+            GLuint old = g_texId;
+            glDeleteTextures(1, &old);
+            g_texId = 0;
+            LogGlError("glDeleteTextures(create)");
+        }
+
+        glGenTextures(1, &g_texId);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, g_texId);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        GLenum err = glGetError();
+        LOGI("DJIUnityNative - Created OES tex id=%u err=0x%x", (unsigned)g_texId, err);
+        return;
+    }
+
+    if (eventID == 2) {
+        // update frame on render thread
+        if (!g_surfaceTexture || !g_updateTexImage) return;
+
+        // Helps some Samsung drivers: ensure OES texture is bound.
+        if (g_texId != 0) {
+            glBindTexture(GL_TEXTURE_EXTERNAL_OES, g_texId);
+            LogGlError("glBindTexture(update)");
+        }
+
+        JNIEnv* env = nullptr;
+        bool alreadyAttached = GetEnvScoped(&env);
+        if (!env) return;
+
+        env->CallVoidMethod(g_surfaceTexture, g_updateTexImage);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            LOGW("DJIUnityNative - updateTexImage threw exception");
+            DetachIfNeeded(alreadyAttached);
+            return;
+        }
+
+        // Heartbeat: log cadence ~ once per second.
+        const uint64_t now = NowMs();
+        const uint64_t gap = (g_prevUpdateMs == 0) ? 0 : (now - g_prevUpdateMs);
+        g_prevUpdateMs = now;
+        g_updates++;
+
+        if (g_lastHeartbeatMs == 0 || (now - g_lastHeartbeatMs) >= 1000) {
+            g_lastHeartbeatMs = now;
+            LOGI("DJIUnityNative - updateTexImage ok updates=%llu gapMs=%llu tex=%u st=%p",
+                 (unsigned long long)g_updates,
+                 (unsigned long long)gap,
+                 (unsigned)g_texId,
+                 g_surfaceTexture);
+        }
+
+        DetachIfNeeded(alreadyAttached);
+        return;
+    }
+
+    if (eventID == 3) {
+        // destroy texture on render thread
+        if (g_texId != 0) {
+            GLuint old = g_texId;
+            glDeleteTextures(1, &old);
+            g_texId = 0;
+
+            GLenum err = glGetError();
+            LOGI("DJIUnityNative - Destroyed OES tex err=0x%x", err);
+        }
+        return;
+    }
+}
+
+typedef void (UNITY_INTERFACE_API *RenderEventFunc)(int);
+
+JNIEXPORT RenderEventFunc JNICALL DJI_GetRenderEventFunc() { return OnRenderEvent; }
+JNIEXPORT int JNICALL DJI_GetTextureId() { return (int)g_texId; }
+
+} // extern "C"
