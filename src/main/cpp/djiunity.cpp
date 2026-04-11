@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <ctime>
 #include <cstdint>
+#include <cstring>
 
 #ifndef UNITY_INTERFACE_API
 #define UNITY_INTERFACE_API
@@ -17,6 +18,13 @@ static JavaVM* g_vm = nullptr;
 static GLuint   g_texId = 0;
 static jobject  g_surfaceTexture = nullptr; // GlobalRef
 static jmethodID g_updateTexImage = nullptr;
+static jmethodID g_getTransformMatrix = nullptr;
+static float    g_texTransform[16] = {
+    1.f, 0.f, 0.f, 0.f,
+    0.f, 1.f, 0.f, 0.f,
+    0.f, 0.f, 1.f, 0.f,
+    0.f, 0.f, 0.f, 1.f
+};
 
 /* -------- timing / counters -------- */
 static uint64_t g_updates = 0;
@@ -65,6 +73,16 @@ static void LogGlError(const char* where) {
     }
 }
 
+static void ResetTransformMatrix() {
+    const float identity[16] = {
+        1.f, 0.f, 0.f, 0.f,
+        0.f, 1.f, 0.f, 0.f,
+        0.f, 0.f, 1.f, 0.f,
+        0.f, 0.f, 0.f, 1.f
+    };
+    std::memcpy(g_texTransform, identity, sizeof(identity));
+}
+
 static void ClearJavaRefs(JNIEnv* env) {
     if (!env) return;
     if (g_surfaceTexture) {
@@ -72,6 +90,8 @@ static void ClearJavaRefs(JNIEnv* env) {
         g_surfaceTexture = nullptr;
     }
     g_updateTexImage = nullptr;
+    g_getTransformMatrix = nullptr;
+    ResetTransformMatrix();
 }
 
 jint JNI_OnLoad(JavaVM* vm, void*) {
@@ -119,10 +139,14 @@ JNIEXPORT void JNICALL DJI_SetSurfaceTexture(void* stPtr) {
     }
 
     g_updateTexImage = env->GetMethodID(stClass, "updateTexImage", "()V");
+    g_getTransformMatrix = env->GetMethodID(stClass, "getTransformMatrix", "([F)V");
     env->DeleteLocalRef(stClass);
 
     if (!g_updateTexImage) {
         LOGW("DJIUnityNative - DJI_SetSurfaceTexture: updateTexImage method not found");
+    }
+    if (!g_getTransformMatrix) {
+        LOGW("DJIUnityNative - DJI_SetSurfaceTexture: getTransformMatrix method not found");
     }
 
     // Reset counters on new SurfaceTexture
@@ -206,6 +230,21 @@ static void UNITY_INTERFACE_API OnRenderEvent(int eventID) {
             return;
         }
 
+        if (g_getTransformMatrix) {
+            jfloatArray matrixArray = env->NewFloatArray(16);
+            if (matrixArray) {
+                env->CallVoidMethod(g_surfaceTexture, g_getTransformMatrix, matrixArray);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    LOGW("DJIUnityNative - getTransformMatrix threw exception");
+                    ResetTransformMatrix();
+                } else {
+                    env->GetFloatArrayRegion(matrixArray, 0, 16, g_texTransform);
+                }
+                env->DeleteLocalRef(matrixArray);
+            }
+        }
+
         // Heartbeat: log cadence ~ once per second.
         const uint64_t now = NowMs();
         const uint64_t gap = (g_prevUpdateMs == 0) ? 0 : (now - g_prevUpdateMs);
@@ -243,5 +282,9 @@ typedef void (UNITY_INTERFACE_API *RenderEventFunc)(int);
 
 JNIEXPORT RenderEventFunc JNICALL DJI_GetRenderEventFunc() { return OnRenderEvent; }
 JNIEXPORT int JNICALL DJI_GetTextureId() { return (int)g_texId; }
+JNIEXPORT void JNICALL DJI_GetSurfaceTextureTransform(float* out16) {
+    if (!out16) return;
+    std::memcpy(out16, g_texTransform, sizeof(g_texTransform));
+}
 
 } // extern "C"
